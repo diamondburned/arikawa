@@ -10,13 +10,16 @@ import (
 	"net"
 	"sync"
 	"time"
-
-	"golang.org/x/crypto/nacl/secretbox"
 )
 
 // ErrDecryptionFailed is returned from ReadPacket if the received packet fails
 // to decrypt.
 var ErrDecryptionFailed = errors.New("decryption failed")
+
+// ErrNoEncryption is returned from Write and ReadPacket if the encryption mode
+// was never negotiated. Use UseEncryption with the mode returned in the voice
+// gateway's Session Description payload before reading or writing audio.
+var ErrNoEncryption = errors.New("voice encryption mode not negotiated")
 
 // defaultDialer is the default dialer that this package uses for all its
 // dialing.
@@ -38,17 +41,17 @@ type Connection struct {
 	stopFreq  chan struct{}
 
 	packet [12]byte
-	secret [32]byte
 
 	sequence  uint16
 	timestamp uint32
-	nonce     [24]byte
 
-	// recv fields
-	recvNonce  [24]byte
-	recvBuf    []byte  // len 1400
-	recvOpus   []byte  // len 1400
-	recvPacket *Packet // uses recvOpus' backing array
+	// enc holds the negotiated encryption mode. It is nil until UseSecret or
+	// UseEncryption is called.
+	enc encrypter
+
+	// recvBuf    []byte // len 1400
+	recvBuf    []byte
+	recvPacket *Packet // uses recvBuf's backing array for the header
 
 	closed sync.Once
 }
@@ -140,7 +143,6 @@ func DialConnectionCustom(
 		ssrc:        ssrc,
 		conn:        conn,
 		recvBuf:     make([]byte, 1400),
-		recvOpus:    make([]byte, 1400),
 		recvPacket:  &Packet{},
 	}, nil
 }
@@ -174,10 +176,26 @@ func (c *Connection) ResetFrequency(frameDuration time.Duration, timeIncr uint32
 	c.timeIncr = timeIncr
 }
 
-// UseSecret uses the given secret. This method is not thread-safe, so it should
-// only be used right after initialization.
+// UseSecret uses the given secret with the legacy xsalsa20_poly1305 encryption
+// mode. Use UseEncryption with the mode negotiated over the voice gateway
+// instead.
+//
+// Deprecated: use UseEncryption.
 func (c *Connection) UseSecret(secret [32]byte) {
-	c.secret = secret
+	c.enc = newXSalsaEncrypter(secret)
+}
+
+// UseEncryption prepares the connection for the negotiated encryption mode.
+// The mode and secret come from the voice gateway's Session Description
+// payload. An unknown mode is returned as an error, and the connection stays
+// unusable for reading and writing audio until a valid mode is set.
+func (c *Connection) UseEncryption(mode string, secret [32]byte) error {
+	enc, err := newEncrypter(mode, secret)
+	if err != nil {
+		return err
+	}
+	c.enc = enc
+	return nil
 }
 
 // SetWriteDeadline sets the UDP connection's write deadline.
@@ -204,7 +222,13 @@ func (c *Connection) Close() error {
 // Write sends a packet of audio into the voice UDP connection. It is made to be
 // stream-compatible: the internal frequency clock will slow Write down to match
 // the real playback time.
+//
+// It returns ErrNoEncryption if the encryption mode was never negotiated.
 func (c *Connection) Write(b []byte) (int, error) {
+	if c.enc == nil {
+		return 0, ErrNoEncryption
+	}
+
 	// Write a new sequence.
 	binary.BigEndian.PutUint16(c.packet[2:4], c.sequence)
 	c.sequence++
@@ -212,12 +236,7 @@ func (c *Connection) Write(b []byte) (int, error) {
 	binary.BigEndian.PutUint32(c.packet[4:8], c.timestamp)
 	c.timestamp += c.timeIncr
 
-	// Copy the first 12 bytes from the packet into the nonce.
-	copy(c.nonce[:12], c.packet[:])
-
-	// Seal the message, but reuse the packet buffer. We pass in the first 12
-	// bytes of the packet, but allow it to reuse the whole packet buffer
-	toSend := secretbox.Seal(c.packet[:12], b, &c.nonce, &c.secret)
+	toSend := c.enc.Seal(c.packet[:12], b)
 
 	select {
 	case <-c.frequency.C:
@@ -266,7 +285,13 @@ const packetHeaderSize = 12
 // ReadPacket reads the UDP connection and returns a packet if successful. The
 // returned packet is invalidated once ReadPacket is called again. To avoid
 // this, manually Copy the packet.
+//
+// It returns ErrNoEncryption if the encryption mode was never negotiated.
 func (c *Connection) ReadPacket() (*Packet, error) {
+	if c.enc == nil {
+		return nil, ErrNoEncryption
+	}
+
 	if c.recvPacket.header == nil {
 		// Initialize the recvPacket's header.
 		c.recvPacket.header = c.recvBuf[:12]
@@ -276,24 +301,6 @@ func (c *Connection) ReadPacket() (*Packet, error) {
 		i, err := c.conn.Read(c.recvBuf)
 		if err != nil {
 			return nil, err
-		}
-
-		if i < packetHeaderSize || (c.recvBuf[0] != 0x80 && c.recvBuf[0] != 0x90) {
-			continue
-		}
-
-		// Copy the nonce to be read.
-		// TODO: once Go 1.17 is released, we can remove recvNonce and directly
-		// cast it as (*[packetHeaderSize]byte)(c.recvBuf).
-		copy(c.recvNonce[:], c.recvBuf[0:packetHeaderSize])
-
-		var ok bool
-
-		// Open (decrypt) the rest of the received bytes.
-		c.recvPacket.Opus, ok = secretbox.Open(
-			c.recvOpus[:0], c.recvBuf[packetHeaderSize:i], &c.recvNonce, &c.secret)
-		if !ok {
-			return nil, ErrDecryptionFailed
 		}
 
 		// Partial structure of the RTP header for reference
@@ -311,48 +318,22 @@ func (c *Connection) ReadPacket() (*Packet, error) {
 		//    https://tools.ietf.org/html/rfc3550#section-5.1
 		//
 
-		// We first check VersionFlags (8-bit) for whether or not the 4th bit
-		// (extension) is set. The value of 0x10 is 0b00010000. RFC3550 section
-		// 5.1 explains the extension bit as:
-		//
-		//    If the extension bit is set, the fixed header MUST be followed by
-		//    exactly one header extension, with a format defined in Section
-		//    5.3.1.
-		//
-		isExtension := c.recvPacket.VersionFlags()&0x10 == 0x10
-
-		// We then check for whether or not the marker bit (9th bit) is set. The
-		// 9th bit is carried over to the second byte (Type), so we check its
-		// presence with 0x80, or 0b10000000. RFC3550 section 5.1 explains the
-		// marker bit as:
-		//
-		//     The interpretation of the marker is defined by a profile.  It is
-		//     intended to allow significant events such as frame boundaries to
-		//     be marked in the packet stream.  A profile MAY define additional
-		//     marker bits or specify that there is no marker bit by changing
-		//     the number of bits in the payload type field (see Section 5.3).
-		//
-		// RFC3350 section 12.1 also writes:
-		//
-		//    When the RTCP packet type field is compared to the corresponding
-		//    octet of the RTP header, this range corresponds to the marker bit
-		//    being 1 (which it usually is not in data packets) and to the high
-		//    bit of the standard payload type field being 1 (since the static
-		//    payload types are typically defined in the low half).
-		//
-		// This implies that, when the marker bit is 1, the received packet is
-		// an RTCP packet and NOT an RTP packet; therefore, we must ignore the
-		// unknown sections, so we do a (NOT isMarker) check below.
-		isMarker := c.recvPacket.Type()&0x80 != 0x0
-
-		if isExtension && !isMarker {
-			extLen := binary.BigEndian.Uint16(c.recvPacket.Opus[2:4])
-			shift := 4 + 4*int(extLen)
-
-			if len(c.recvPacket.Opus) > shift {
-				c.recvPacket.Opus = c.recvPacket.Opus[shift:]
-			}
+		// Only accept RTP version-2 audio packets. When the marker bit (9th bit,
+		// carried over into the second byte) is set, the packet is an RTCP packet
+		// instead, so it is skipped. RFC 3550 section 12.1 explains the marker
+		// bit's role in this distinction.
+		if i < packetHeaderSize || c.recvBuf[0]&0xC0 != 0x80 || c.recvBuf[1]&0x80 != 0 {
+			continue
 		}
+
+		// Decrypt the rest of the received bytes. Header extensions are handled
+		// inside the encrypter, since their location depends on the negotiated
+		// encryption mode.
+		opus, err := c.enc.Open(c.recvBuf[:i])
+		if err != nil {
+			return nil, err
+		}
+		c.recvPacket.Opus = opus
 
 		return c.recvPacket, nil
 	}
