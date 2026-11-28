@@ -19,7 +19,11 @@ import (
 	"github.com/diamondburned/arikawa/v3/voice/voicegateway"
 )
 
-// Protocol is the encryption protocol that this library uses.
+// Protocol is the encryption protocol that this library used to negotiate. The
+// library now negotiates udp.PreferredEncryptionMode and honors whatever mode
+// the voice server replies with in the Session Description payload.
+//
+// Deprecated: see udp.PreferredEncryptionMode.
 const Protocol = "xsalsa20_poly1305"
 
 // ErrAlreadyConnecting is returned when the session is already connecting.
@@ -451,7 +455,7 @@ func (s *Session) spinGateway(ctx context.Context, gwch <-chan ws.Op) error {
 					Data: voicegateway.SelectProtocolData{
 						Address: conn.GatewayIP,
 						Port:    conn.GatewayPort,
-						Mode:    Protocol,
+						Mode:    udp.PreferredEncryptionMode,
 					},
 				}); err != nil {
 					return fmt.Errorf("failed to send SelectProtocolCommand: %w", err)
@@ -462,10 +466,14 @@ func (s *Session) spinGateway(ctx context.Context, gwch <-chan ws.Op) error {
 					return errors.New("server bug: SessionDescription before Ready")
 				}
 
-				ws.WSDebug("Received secret key from voice gateway")
+				ws.WSDebug("Received encryption mode", data.Mode, "from voice gateway")
 
-				// We're done.
-				conn.UseSecret(data.SecretKey)
+				// The mode in the Session Description payload is what the voice
+				// server actually picked, which may differ from what was asked
+				// for. Prepare the UDP connection for it.
+				if err := conn.UseEncryption(data.Mode, data.SecretKey); err != nil {
+					return fmt.Errorf("voice server negotiated unsupported encryption mode: %w", err)
+				}
 				return nil
 			}
 
