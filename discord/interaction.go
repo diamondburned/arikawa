@@ -533,10 +533,11 @@ type CommandInteractionOption struct {
 }
 
 var optionSupportedSnowflakeTypes = map[reflect.Type]CommandOptionType{
-	reflect.TypeFor[ChannelID](): ChannelOptionType,
-	reflect.TypeFor[UserID]():    UserOptionType,
-	reflect.TypeFor[RoleID]():    RoleOptionType,
-	reflect.TypeFor[Snowflake](): MentionableOptionType,
+	reflect.TypeFor[ChannelID]():    ChannelOptionType,
+	reflect.TypeFor[UserID]():       UserOptionType,
+	reflect.TypeFor[RoleID]():       RoleOptionType,
+	reflect.TypeFor[AttachmentID](): AttachmentOptionType,
+	reflect.TypeFor[Snowflake]():    MentionableOptionType,
 }
 
 func optionKindSwitch(kind reflect.Kind, typ CommandOptionType) (expectType CommandOptionType) {
@@ -571,6 +572,7 @@ func optionKindSwitch(kind reflect.Kind, typ CommandOptionType) (expectType Comm
 //   - ChannelID (ChannelOptionType)
 //   - UserID (UserOptionType)
 //   - RoleID (RoleOptionType)
+//   - AttachmentID (AttachmentOptionType)
 //   - Snowflake (MentionableOptionType)
 //   - string (StringOptionType)
 //   - bool (BooleanOptionType)
